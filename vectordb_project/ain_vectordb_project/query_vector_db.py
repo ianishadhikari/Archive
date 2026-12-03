@@ -29,7 +29,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 DB_PATH = str(BASE_DIR / "chroma_db")
 COLLECTION_NAME = "ain_chunks"
-question = "यदि कुनै व्यक्तिसँग मोटरसाइकल चलाउने चालक अनुमतिपत्र छैन भने के उसले मोटरसाइकल चलाउन सक्छ?"
+question = "ड्राइभिङ लाइसेन्स नवीकरण गर्न कति शुल्क लाग्छ?"
 
 
 def get_collection():

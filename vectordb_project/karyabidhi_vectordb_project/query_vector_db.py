@@ -108,4 +108,4 @@ if __name__ == "__main__":
     print("To run a REAL query with a live question, uncomment below")
     print("(requires bge-m3 model download):")
     print("=" * 70)
-    embed_and_query("shashwat", top_k=5)
+    embed_and_query(question, top_k=5)
