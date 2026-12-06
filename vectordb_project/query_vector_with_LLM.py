@@ -1,117 +1,200 @@
 """
-query_vector_with_LLM.py  (MERGED: Ain + Niyamawali + Karyabidhi + ANNEXES)
---------------------------------------------------------------------------
-Save this file inside:  vectordb_project/   (next to the merged_db folder)
+query_vector_with_LLM.py
+=======================
+Merged RAG pipeline for Nepal transport-law documents:
+Ain + Niyamawali + Karyabidhi + annexes.
 
-Goal:
-    question -> search ALL books + annexes -> build CONTEXT -> Qwen3 writes the answer
+Save this file inside vectordb_project/, beside merged_db/.
 
-What is new in this version
-    1. merged_db now has 553 chunks (405 clauses + 148 annex chunks).
-    2. Annex parts are GROUPED: a big annex (e.g. annex 63 has 23 parts) counts
-       as ONE result, so it cannot fill all the slots.
-    3. Annex chunks are mostly UNVERIFIED OCR drafts. They are labelled in the
-       CONTEXT, and the LLM is told to flag any number taken from them.
-    4. Each chunk is cut to MAX_CHARS_PER_CHUNK so the prompt fits in the model's
-       context window (Ollama silently drops the START of a prompt that is too long).
-
-Run:
+CLI usage:
     python query_vector_with_LLM.py
-    python query_vector_with_LLM.py "your question here"
+    python query_vector_with_LLM.py "ड्राइभिङ लाइसेन्स नवीकरण गर्न कति शुल्क लाग्छ?"
+
+Python usage (for the FastAPI backend):
+    from query_vector_with_LLM import answer_question
+    result = answer_question("तपाईंको प्रश्न")
+
+The embedding model, ChromaDB client/collection, and Ollama model are
+reused across calls within the same Python process.
 """
+
+from __future__ import annotations
 
 import json
 import re
 import sys
 from pathlib import Path
+from threading import Lock
+from typing import Any
 
 import chromadb
 import ollama
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = str(BASE_DIR / "merged_db")
 COLLECTION_NAME = "dotm_all"
 
-LLM_MODEL = "qwen3:8b"
+EMBEDDING_MODEL_NAME = "BAAI/bge-m3"
+LLM_MODEL = "qwen3:4b"
+
 TOP_K = 5
-NUM_CTX = 12288            # context window given to the LLM (tokens)
+NUM_CTX = 12288
 
-# None  = search all 3 books
-# or one of: "ain_2049", "niyam_2054", "nirdeshika_2060"
-# (annexes belong to their parent book, so they are included in these too)
-SOURCE_FILTER = None
+# None = search all three books.
+# Or use: "ain_2049", "niyam_2054", "nirdeshika_2060".
+# Annexes are filtered together with their parent book.
+SOURCE_FILTER: str | None = None
 
-# True  = annex chunks can appear in the results
-# False = only clauses (Ain / Niyamawali / Karyabidhi)
+# True = annex chunks may appear in retrieval results.
+# False = retrieve clauses only.
 INCLUDE_ANNEXES = True
 
-# Fetch this many times TOP_K candidates, then group annex parts together
+# Retrieve extra candidates before grouping annex parts.
 CANDIDATE_MULTIPLIER = 6
 MIN_CANDIDATES = 30
 
-# Cut each chunk to this many characters before sending it to the LLM.
-# (Karyabidhi has chunks of 10,000+ characters; Devanagari uses many tokens.)
+# Limit each retrieved chunk before adding it to the LLM prompt.
 MAX_CHARS_PER_CHUNK = 1800
 
-# Friendly names, used so the LLM (and you) can see which book a clause is from
 BOOK_NAMES = {
     "ain_2049": "Ain (Act)",
     "niyam_2054": "Niyamawali (Rules)",
     "nirdeshika_2060": "Karyabidhi Nirdeshika (Directive)",
 }
 
+DEFAULT_QUESTION = "ड्राइभिङ लाइसेन्स नवीकरण गर्न कति शुल्क लाग्छ?"
 
-question = "ड्राइभिङ लाइसेन्स नवीकरण गर्न कति शुल्क लाग्छ?"
+# Lazy-loaded shared resources. These are initialized once per process.
+_embedding_model = None
+_chroma_client = None
+_collection = None
+_resource_lock = Lock()
+_embedding_lock = Lock()
 
-# optional: python query_vector_with_LLM.py "your question"
-if len(sys.argv) > 1:
-    question = " ".join(sys.argv[1:])
+
+# ---------------------------------------------------------------------------
+# Resource initialization
+# ---------------------------------------------------------------------------
+
+def get_embedding_model():
+    """Load BGE-M3 once and reuse it for subsequent questions."""
+    global _embedding_model
+
+    if _embedding_model is None:
+        with _resource_lock:
+            if _embedding_model is None:
+                try:
+                    from FlagEmbedding import BGEM3FlagModel
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "FlagEmbedding is not installed. Install it in the active "
+                        "virtual environment with: pip install FlagEmbedding"
+                    ) from exc
+
+                _embedding_model = BGEM3FlagModel(
+                    EMBEDDING_MODEL_NAME,
+                    use_fp16=True,
+                )
+
+    return _embedding_model
 
 
 def get_collection():
-    client = chromadb.PersistentClient(path=DB_PATH)
-    return client.get_collection(COLLECTION_NAME)
+    """Open the persistent ChromaDB collection once and reuse it."""
+    global _chroma_client, _collection
+
+    if _collection is None:
+        with _resource_lock:
+            if _collection is None:
+                if not Path(DB_PATH).exists():
+                    raise FileNotFoundError(
+                        f"ChromaDB directory was not found: {DB_PATH}\n"
+                        "Make sure this script is saved beside the merged_db folder."
+                    )
+
+                _chroma_client = chromadb.PersistentClient(path=DB_PATH)
+                try:
+                    _collection = _chroma_client.get_collection(COLLECTION_NAME)
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Could not open ChromaDB collection '{COLLECTION_NAME}' "
+                        f"inside '{DB_PATH}'. Check the database path and collection name."
+                    ) from exc
+
+    return _collection
 
 
-def check_answer(answer, context, retrieved_ids):
-    problems = []
+# ---------------------------------------------------------------------------
+# Citation and answer validation
+# ---------------------------------------------------------------------------
 
-    # CHECK 1: every [id] in the answer must be one we actually retrieved
+def _normalize_digits(value: str) -> str:
+    """Convert Devanagari digits to ASCII digits for comparisons."""
+    devanagari_digits = "०१२३४५६७८९"
+    translation = str.maketrans(devanagari_digits, "0123456789")
+    return value.translate(translation)
+
+
+def check_answer(answer: str, context: str, retrieved_ids: list[str]) -> list[str]:
+    """Check that cited chunk IDs were retrieved and OCR caveats are present."""
+    problems: list[str] = []
+    retrieved_id_set = set(retrieved_ids)
+
+    # Every bracketed citation must refer to a retrieved chunk.
     cited_ids = re.findall(r"\[([^\]]+)\]", answer)
-    for cid in cited_ids:
-        if cid not in retrieved_ids:
-            problems.append(f"Cited ID not retrieved: {cid}")
+    for citation_id in cited_ids:
+        if citation_id not in retrieved_id_set:
+            problems.append(f"Cited ID not retrieved: {citation_id}")
 
-    # CHECK 2 (your turn): every अनुसूची-N in the answer must appear in the context
-    schedules = re.findall(r"अनुसूची-[०-९0-9]+", answer)
-    for s in schedules:
-        pass  # TODO: if s is NOT in context, add a problem message
+    # Any Schedule number named by the answer must occur in the supplied context.
+    answer_schedules = re.findall(r"अनुसूची\s*[-–]?\s*[०-९0-9]+", answer)
+    context_schedules = re.findall(r"अनुसूची\s*[-–]?\s*[०-९0-9]+", context)
+    normalized_context_schedules = {
+        re.sub(r"\s+", "", _normalize_digits(item)).replace("–", "-")
+        for item in context_schedules
+    }
 
-    # CHECK 3: if the answer cites an UNVERIFIED annex chunk, it must say so
-    for cid in cited_ids:
-        start = context.find(f"[{cid}]")
-        if start == -1:
-            continue
-        header = context[start:start + 300]      # the label line of that chunk
-        if "UNVERIFIED" in header and "OCR" not in answer and "अप्रमाणित" not in answer:
-            problems.append(
-                f"Cites unverified annex {cid} but the answer has no verification note"
-            )
+    for schedule in answer_schedules:
+        normalized_schedule = re.sub(
+            r"\s+", "", _normalize_digits(schedule)
+        ).replace("–", "-")
+        if normalized_schedule not in normalized_context_schedules:
+            problems.append(f"Schedule reference not found in retrieved context: {schedule}")
+
+    # If a cited source is an unverified OCR annex, require a verification warning.
+    has_ocr_warning = "OCR" in answer.upper() or "अप्रमाणित" in answer
+    if not has_ocr_warning:
+        for citation_id in cited_ids:
+            marker = f"[{citation_id}]"
+            start = context.find(marker)
+            if start == -1:
+                continue
+
+            header = context[start : start + 350]
+            if "UNVERIFIED OCR DRAFT" in header:
+                problems.append(
+                    "Cites unverified OCR annex "
+                    f"{citation_id} but the answer has no OCR verification warning"
+                )
 
     return problems
 
-fake_answer = "फी अनुसूची-९९ मा छ [ain_ch1_१] [ain_ch4_५६]"
-print(check_answer(fake_answer, "अनुसूची-३", ["ain_ch4_५६"]))
-
 
 # ---------------------------------------------------------------------------
-# Grouping helpers (annex parts -> one result)
+# Retrieval helpers
 # ---------------------------------------------------------------------------
-def build_where():
+
+def build_where() -> dict[str, Any] | None:
     """Build the Chroma metadata filter from SOURCE_FILTER and INCLUDE_ANNEXES."""
-    conditions = []
+    conditions: list[dict[str, Any]] = []
+
     if SOURCE_FILTER is not None:
         conditions.append({"source_document": SOURCE_FILTER})
+
     if not INCLUDE_ANNEXES:
         conditions.append({"document_type": {"$ne": "annex"}})
 
@@ -122,93 +205,107 @@ def build_where():
     return {"$and": conditions}
 
 
-def group_key(id_, meta):
-    """Parts of the same annex share one key; every other chunk stays alone."""
-    if meta.get("content_type") == "annex":
-        return ("annex", meta.get("source_document"), meta.get("annex_number"))
-    return ("chunk", id_)
+def group_key(chunk_id: str, metadata: dict[str, Any]) -> tuple[Any, ...]:
+    """Group parts of the same annex; keep ordinary chunks separate."""
+    if metadata.get("content_type") == "annex":
+        return (
+            "annex",
+            metadata.get("source_document"),
+            metadata.get("annex_number"),
+        )
+    return ("chunk", chunk_id)
 
 
-def pages_text(page_lists):
-    pages = sorted({p for pages in page_lists for p in pages})
+def pages_text(page_lists: list[list[Any]]) -> str:
+    """Format unique source PDF page numbers safely."""
+    pages = {str(page) for page_list in page_lists for page in page_list if page is not None}
     if not pages:
         return "N/A"
-    if len(pages) == 1:
-        return str(pages[0])
-    return f"{pages[0]}-{pages[-1]}"
+
+    def sort_key(page: str):
+        normalized = _normalize_digits(page)
+        return (0, int(normalized)) if normalized.isdigit() else (1, normalized)
+
+    ordered_pages = sorted(pages, key=sort_key)
+    if len(ordered_pages) == 1:
+        return ordered_pages[0]
+    return f"{ordered_pages[0]}-{ordered_pages[-1]}"
 
 
-def group_results(results, top_k):
-    """
-    Candidates arrive best-first. Keep the best chunk of every group, remember how
-    many parts matched and their PDF pages. Returns the SAME shape as Chroma's
-    results, so print_results / build_context / check_answer work unchanged.
-    """
+def group_results(results: dict[str, Any], top_k: int) -> dict[str, Any]:
+    """Collapse matching annex parts into one result while keeping best match."""
     ids = results["ids"][0]
-    docs = results["documents"][0]
-    metas = results["metadatas"][0]
-    dists = results["distances"][0]
+    documents = results["documents"][0]
+    metadatas = results["metadatas"][0]
+    distances = results["distances"][0]
 
-    groups = {}
-    order = []
-    for i in range(len(ids)):
-        meta = metas[i] or {}
-        key = group_key(ids[i], meta)
+    groups: dict[tuple[Any, ...], dict[str, Any]] = {}
+    ordered_keys: list[tuple[Any, ...]] = []
+
+    for index, chunk_id in enumerate(ids):
+        metadata = metadatas[index] or {}
+        key = group_key(chunk_id, metadata)
+
         if key not in groups:
-            groups[key] = {"best": i, "parts": 0, "page_lists": []}
-            order.append(key)
+            groups[key] = {
+                "best_index": index,
+                "parts": 0,
+                "page_lists": [],
+            }
+            ordered_keys.append(key)
+
         groups[key]["parts"] += 1
+
+        raw_pages = metadata.get("source_pages", "[]")
         try:
-            groups[key]["page_lists"].append(json.loads(meta.get("source_pages", "[]")))
-        except (TypeError, ValueError):
+            parsed_pages = json.loads(raw_pages) if isinstance(raw_pages, str) else raw_pages
+            if isinstance(parsed_pages, list):
+                groups[key]["page_lists"].append(parsed_pages)
+        except (TypeError, ValueError, json.JSONDecodeError):
             pass
 
-    out = {"ids": [[]], "documents": [[]], "metadatas": [[]], "distances": [[]]}
-    for key in order[:top_k]:
-        g = groups[key]
-        i = g["best"]
-        meta = dict(metas[i] or {})
-        meta["_parts"] = g["parts"]                       # extra info for display
-        meta["_pages"] = pages_text(g["page_lists"])
-        out["ids"][0].append(ids[i])
-        out["documents"][0].append(docs[i])
-        out["metadatas"][0].append(meta)
-        out["distances"][0].append(dists[i])
-    return out
+    grouped = {
+        "ids": [[]],
+        "documents": [[]],
+        "metadatas": [[]],
+        "distances": [[]],
+    }
+
+    for key in ordered_keys[:top_k]:
+        group = groups[key]
+        index = group["best_index"]
+        metadata = dict(metadatas[index] or {})
+        metadata["_parts"] = group["parts"]
+        metadata["_pages"] = pages_text(group["page_lists"])
+
+        grouped["ids"][0].append(ids[index])
+        grouped["documents"][0].append(documents[index])
+        grouped["metadatas"][0].append(metadata)
+        grouped["distances"][0].append(distances[index])
+
+    return grouped
 
 
-def is_unverified(meta):
-    return meta.get("content_type") == "annex" and meta.get("needs_verification") is not False
+def is_unverified(metadata: dict[str, Any]) -> bool:
+    """Return True for annex chunks not explicitly marked as verified."""
+    return (
+        metadata.get("content_type") == "annex"
+        and metadata.get("needs_verification") is not False
+    )
 
 
-def print_results(results):
-    ids = results["ids"][0]
-    docs = results["documents"][0]
-    metas = results["metadatas"][0]
-    dists = results["distances"][0]
+def embed_and_query(question: str, top_k: int = TOP_K) -> dict[str, Any]:
+    """Embed a question with BGE-M3 and retrieve/group ChromaDB results."""
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("Question cannot be empty.")
+    if top_k < 1:
+        raise ValueError("top_k must be at least 1.")
 
-    for rank, (id_, doc, meta, dist) in enumerate(zip(ids, docs, metas, dists), start=1):
-        similarity = 1 - dist  # chroma returns distance; smaller = closer
-        book = BOOK_NAMES.get(meta.get("source_document"), "?")
-        print(f"\n#{rank}  chunk_id: {id_}   (similarity ≈ {similarity:.3f})")
-        print(f"    book: {book}")
-        if meta.get("content_type") == "annex":
-            print(f"    annex {meta.get('annex_number')}: {meta.get('annex_title')}"
-                  f"   (matching parts: {meta.get('_parts')}, PDF pages: {meta.get('_pages')})")
-            if is_unverified(meta):
-                print("    ⚠️  UNVERIFIED OCR DRAFT - check the PDF pages")
-        else:
-            print(f"    chapter {meta.get('chapter')}, clause {meta.get('clause_number')}")
-        print(f"    title: {meta.get('title')}")
-        print(f"    content: {doc[:150]}{'...' if len(doc) > 150 else ''}")
-
-
-def embed_and_query(question, top_k=TOP_K):
-    """Turn the question into numbers with bge-m3, then search Chroma."""
-    from FlagEmbedding import BGEM3FlagModel
-
-    model = BGEM3FlagModel("BAAI/bge-m3", use_fp16=True)
-    query_vector = model.encode([question])["dense_vecs"][0].tolist()
+    model = get_embedding_model()
+    # Serialize model.encode calls in case multiple API requests arrive together.
+    with _embedding_lock:
+        encoded = model.encode([question.strip()])
+    query_vector = encoded["dense_vecs"][0].tolist()
 
     collection = get_collection()
     where_filter = build_where()
@@ -218,98 +315,241 @@ def embed_and_query(question, top_k=TOP_K):
     else:
         available = collection.count()
 
-    n = min(max(top_k * CANDIDATE_MULTIPLIER, MIN_CANDIDATES), available)
+    if available == 0:
+        return {
+            "ids": [[]],
+            "documents": [[]],
+            "metadatas": [[]],
+            "distances": [[]],
+        }
 
-    # If grouping leaves fewer than top_k results, fetch more candidates and retry
+    candidate_count = min(
+        max(top_k * CANDIDATE_MULTIPLIER, MIN_CANDIDATES),
+        available,
+    )
+
     while True:
-        raw = collection.query(
+        raw_results = collection.query(
             query_embeddings=[query_vector],
-            n_results=n,
+            n_results=candidate_count,
             where=where_filter,
             include=["documents", "metadatas", "distances"],
         )
-        results = group_results(raw, top_k)
-        if len(results["ids"][0]) >= top_k or n >= available:
+
+        grouped_results = group_results(raw_results, top_k)
+        if len(grouped_results["ids"][0]) >= top_k or candidate_count >= available:
             break
-        n = min(n * 2, available)
 
-    print(f"Query: {question}")
-    print_results(results)
-    return results
+        candidate_count = min(candidate_count * 2, available)
+
+    return grouped_results
 
 
-def build_context(results):
-    """
-    Make ONE text block from the top chunks, like:
-        [ain_ch4_४५] (Ain (Act)) कुनै पनि व्यक्तिले ...
-        [niyama_annex_३] (Niyamawali (Rules), अनुसूची-३) {UNVERIFIED OCR DRAFT; PDF pages 43-50} दस्तुर ...
-    """
+# ---------------------------------------------------------------------------
+# Context and LLM generation
+# ---------------------------------------------------------------------------
+
+def build_context(results: dict[str, Any]) -> str:
+    """Build the labelled context block passed to the language model."""
     ids = results["ids"][0]
-    docs = results["documents"][0]
-    metas = results["metadatas"][0]
+    documents = results["documents"][0]
+    metadatas = results["metadatas"][0]
 
-    blocks = []
-    for id_, doc, meta in zip(ids, docs, metas):
-        book = BOOK_NAMES.get(meta.get("source_document"), "unknown book")
+    blocks: list[str] = []
 
-        label = f"[{id_}] ({book}"
-        if meta.get("content_type") == "annex":
-            label += f", अनुसूची-{meta.get('annex_number')}"
+    for chunk_id, document, metadata in zip(ids, documents, metadatas):
+        metadata = metadata or {}
+        book = BOOK_NAMES.get(metadata.get("source_document"), "unknown book")
+
+        label = f"[{chunk_id}] ({book}"
+        if metadata.get("content_type") == "annex":
+            label += f", अनुसूची-{metadata.get('annex_number')}"
         label += ")"
-        if is_unverified(meta):
-            label += f" {{UNVERIFIED OCR DRAFT; PDF pages {meta.get('_pages')}}}"
 
-        text = doc.strip()
+        if is_unverified(metadata):
+            label += (
+                " {UNVERIFIED OCR DRAFT; PDF pages "
+                + str(metadata.get("_pages", "N/A"))
+                + "}"
+            )
+
+        text = (document or "").strip()
         if len(text) > MAX_CHARS_PER_CHUNK:
             text = text[:MAX_CHARS_PER_CHUNK] + " ...[cut]"
 
         blocks.append(f"{label} {text}")
+
     return "\n\n".join(blocks)
 
 
-def ask_llm(question, context):
+def ask_llm(question: str, context: str) -> str:
+    """Generate a grounded answer using the retrieved context and Ollama."""
+    if not context.strip():
+        return (
+            "उपलब्ध यातायात कानुनी कागजातबाट यस प्रश्नको उत्तर दिन पर्याप्त "
+            "सम्बन्धित सामग्री भेटिएन। कृपया अर्को तरिकाले प्रश्न सोध्नुहोस्।"
+        )
+
     prompt = f"""You are a helper for Nepal's transport (DOTM) laws.
-Use ONLY the CONTEXT. Never invent numbers or advice that is not in the CONTEXT.
-Answer in the same language as the QUESTION, using exactly this format:
+Use ONLY the CONTEXT. Never invent numbers, fees, legal provisions, or advice
+that are not supported by the CONTEXT. If the context is insufficient, say so.
+Answer in the same language as the QUESTION, using this format:
 
 उत्तर: (1-2 sentences answering the question)
 कानुनले के भन्छ: (bullet points of the relevant facts from CONTEXT)
 के उल्लेख छैन: (what the CONTEXT does not give, e.g. an amount. If the CONTEXT
-says the amount is in a Schedule (अनुसूची), name that Schedule.)
-स्रोत: (the clause IDs used, like [ain_ch4_५६], [niyama_ch4_२३])
+says the amount is in a Schedule (अनुसूची), name that exact Schedule.)
+स्रोत: (only the retrieved chunk IDs, like [ain_ch4_५६], [niyama_ch4_२३])
 
 When the CONTEXT says a fee is "as per Schedule N" (अनुसूची-N बमोजिमको दस्तुर),
 name exactly that Schedule N. Never use a Schedule number that belongs to
 something else (for example a medical certificate format).
 
-Some CONTEXT items are marked {{UNVERIFIED OCR DRAFT}}. They are scanned schedule
-tables and their numbers may be misread. If you use a number from such an item:
-- write the number, and add: (अप्रमाणित OCR - PDF पृष्ठ X-Y मा जाँच गर्नुहोस्)
-  using the PDF pages given in the marker;
+Some CONTEXT items are marked {{UNVERIFIED OCR DRAFT}}. Their scanned schedule
+text and numbers may be misread. If you use a number from such an item:
+- write the number and add: (अप्रमाणित OCR - PDF पृष्ठ X-Y मा जाँच गर्नुहोस्),
+  using the PDF pages given in that item's marker;
 - if a number looks garbled, or you cannot tell which row or column it belongs
   to, say it is unclear instead of guessing.
+
+Do not cite a chunk ID unless that exact ID appears in the CONTEXT.
+Do not create citations to documents that were not retrieved.
 
 CONTEXT:
 {context}
 
 QUESTION:
-{question}"""
+{question.strip()}"""
 
     response = ollama.chat(
         model=LLM_MODEL,
         messages=[{"role": "user", "content": prompt}],
         options={"temperature": 0, "num_ctx": NUM_CTX},
     )
+
     answer = response["message"]["content"]
-    # Qwen3 may include its thinking between <think> tags; remove it
+    # Qwen3 may include its reasoning between <think> tags; do not show it.
     answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL).strip()
     return answer
 
 
+# ---------------------------------------------------------------------------
+# Public function used by FastAPI
+# ---------------------------------------------------------------------------
+
+def build_sources(results: dict[str, Any]) -> list[dict[str, Any]]:
+    """Convert retrieved metadata into JSON-serializable source records."""
+    sources: list[dict[str, Any]] = []
+
+    for chunk_id, metadata, distance in zip(
+        results["ids"][0],
+        results["metadatas"][0],
+        results["distances"][0],
+    ):
+        metadata = metadata or {}
+        source_document = metadata.get("source_document")
+        content_type = metadata.get("content_type")
+
+        source = {
+            "chunk_id": chunk_id,
+            "document": BOOK_NAMES.get(source_document, "Unknown document"),
+            "source_document": source_document,
+            "content_type": content_type,
+            "title": metadata.get("title"),
+            "chapter": metadata.get("chapter"),
+            "clause_number": metadata.get("clause_number"),
+            "annex_number": metadata.get("annex_number"),
+            "annex_title": metadata.get("annex_title"),
+            "pdf_pages": metadata.get("_pages", "N/A"),
+            "matching_parts": metadata.get("_parts", 1),
+            "unverified": is_unverified(metadata),
+            "similarity": round(1 - float(distance), 4),
+        }
+        sources.append(source)
+
+    return sources
 
 
-if __name__ == "__main__":
+def answer_question(question: str) -> dict[str, Any]:
+    """Run the complete RAG pipeline and return data suitable for a web API."""
+    question = question.strip() if isinstance(question, str) else ""
+    if not question:
+        raise ValueError("Please enter a question.")
+
     results = embed_and_query(question, top_k=TOP_K)
+    if not results["ids"][0]:
+        return {
+            "answer": (
+                "उपलब्ध यातायात कानुनी कागजातमा यस प्रश्नसँग सम्बन्धित सामग्री "
+                "भेटिएन। कृपया अर्को तरिकाले प्रश्न सोध्नुहोस्।"
+            ),
+            "sources": [],
+            "validation": ["No relevant documents were retrieved."],
+        }
+
+    context = build_context(results)
+    answer = ask_llm(question, context)
+    retrieved_ids = results["ids"][0]
+    validation = check_answer(answer, context, retrieved_ids)
+
+    return {
+        "answer": answer,
+        "sources": build_sources(results),
+        "validation": validation,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Terminal interface (kept for testing without the webpage)
+# ---------------------------------------------------------------------------
+
+def print_results(results: dict[str, Any]) -> None:
+    """Print retrieved results in a readable format for CLI debugging."""
+    ids = results["ids"][0]
+    documents = results["documents"][0]
+    metadatas = results["metadatas"][0]
+    distances = results["distances"][0]
+
+    for rank, (chunk_id, document, metadata, distance) in enumerate(
+        zip(ids, documents, metadatas, distances), start=1
+    ):
+        metadata = metadata or {}
+        similarity = 1 - float(distance)
+        book = BOOK_NAMES.get(metadata.get("source_document"), "?")
+
+        print(f"\n#{rank}  chunk_id: {chunk_id}   (similarity ≈ {similarity:.3f})")
+        print(f"    book: {book}")
+
+        if metadata.get("content_type") == "annex":
+            print(
+                f"    annex {metadata.get('annex_number')}: {metadata.get('annex_title')}"
+                f"   (matching parts: {metadata.get('_parts')}, "
+                f"PDF pages: {metadata.get('_pages')})"
+            )
+            if is_unverified(metadata):
+                print("    WARNING: UNVERIFIED OCR DRAFT - check the PDF pages")
+        else:
+            print(
+                f"    chapter {metadata.get('chapter')}, "
+                f"clause {metadata.get('clause_number')}"
+            )
+
+        print(f"    title: {metadata.get('title')}")
+        preview = (document or "")[:150]
+        print(f"    content: {preview}{'...' if len(document or '') > 150 else ''}")
+
+
+def main() -> None:
+    """Run one question from the terminal."""
+    question = " ".join(sys.argv[1:]).strip() if len(sys.argv) > 1 else DEFAULT_QUESTION
+
+    print(f"Query: {question}")
+    results = embed_and_query(question, top_k=TOP_K)
+
+    print("\n" + "=" * 70)
+    print("RETRIEVED DOCUMENTS")
+    print("=" * 70)
+    print_results(results)
 
     context = build_context(results)
     print("\n" + "=" * 70)
@@ -323,6 +563,9 @@ if __name__ == "__main__":
     print("=" * 70)
     print(answer)
 
-    retrieved_ids = results["ids"][0]
-    problems = check_answer(answer, context, retrieved_ids)
-    print("\nCHECK:", problems if problems else "OK ✅")
+    problems = check_answer(answer, context, results["ids"][0])
+    print("\nCHECK:", problems if problems else "OK")
+
+
+if __name__ == "__main__":
+    main()

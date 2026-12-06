@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#101a2c" />
+    <meta
+      name="description"
+      content="GovAgent — AI assistant for Nepal transport laws and regulations."
+    />
+    <title>GovAgent — Nepal Transport Law Assistant</title>
+    <link rel="stylesheet" href="/static/style.css" />
+    <script src="/static/script.js" defer></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <aside class="sidebar" aria-label="Application sidebar">
+        <a class="brand" href="/" aria-label="GovAgent home">
+          <span class="brand-mark" aria-hidden="true">G</span>
+          <span class="brand-copy"
+            ><strong>GovAgent</strong><small>NEPAL TRANSPORT LAW</small></span
+          >
+        </a>
+
+        <button class="new-chat-button" id="new-chat-button" type="button">
+          <span aria-hidden="true">＋</span> New conversation
+        </button>
+
+        <div class="sidebar-section">
+          <p class="section-label">YOUR ASSISTANT</p>
+          <div class="sidebar-info active-nav">
+            <span class="nav-icon" aria-hidden="true">▤</span>
+            <span>Transport law assistant</span>
+          </div>
+        </div>
+
+        <div class="sidebar-section document-section">
+          <p class="section-label">KNOWLEDGE BASE</p>
+          <div class="document-item">
+            <span class="document-dot act"></span
+            ><span
+              ><strong>Ain 2049</strong
+              ><small>Transport Management Act</small></span
+            >
+          </div>
+          <div class="document-item">
+            <span class="document-dot rules"></span
+            ><span
+              ><strong>Niyamawali 2054</strong
+              ><small>Transport Management Rules</small></span
+            >
+          </div>
+          <div class="document-item">
+            <span class="document-dot directive"></span
+            ><span
+              ><strong>Karyabidhi 2060</strong
+              ><small>Procedure Directive</small></span
+            >
+          </div>
+        </div>
+
+        <div class="sidebar-bottom">
+          <div class="connection-card">
+            <span class="connection-indicator" id="connection-indicator"></span>
+            <div>
+              <strong id="connection-label">Checking services…</strong
+              ><small id="connection-detail">Connecting to local backend</small>
+            </div>
+          </div>
+          <p class="sidebar-footnote">Local AI · Powered by Ollama</p>
+        </div>
+      </aside>
+
+      <main class="main-panel">
+        <header class="topbar">
+          <div class="mobile-brand">
+            <span class="brand-mark">G</span><strong>GovAgent</strong>
+          </div>
+          <div class="topbar-context">
+            <span class="context-indicator"></span> Nepal Transport Law
+            Assistant
+          </div>
+          <a
+            class="docs-link"
+            href="/docs"
+            target="_blank"
+            rel="noopener noreferrer"
+            >API docs <span aria-hidden="true">↗</span></a
+          >
+        </header>
+
+        <section class="chat-area" aria-label="Chat conversation">
+          <div class="welcome-panel" id="welcome-panel">
+            <div class="welcome-emblem" aria-hidden="true"><span>G</span></div>
+            <p class="eyebrow">YOUR TRANSPORT LAW COMPANION</p>
+            <h1>Understand Nepal's<br /><span>transport laws.</span></h1>
+            <p class="welcome-description">
+              Ask a question about vehicle registration, driving licences, route
+              permits, fees, or transport regulations.
+            </p>
+
+            <div class="suggestion-grid" aria-label="Suggested questions">
+              <button
+                class="suggestion-card"
+                type="button"
+                data-question="ड्राइभिङ लाइसेन्स नवीकरण गर्न के प्रक्रिया पूरा गर्नुपर्छ?"
+              >
+                <span class="suggestion-icon">↻</span
+                ><span
+                  ><strong>Driving licence renewal</strong
+                  ><small>Process and requirements</small></span
+                ><span class="suggestion-arrow">↗</span>
+              </button>
+              <button
+                class="suggestion-card"
+                type="button"
+                data-question="सवारी साधन नामसारी गर्न के कागजात चाहिन्छ?"
+              >
+                <span class="suggestion-icon">⇄</span
+                ><span
+                  ><strong>Vehicle ownership transfer</strong
+                  ><small>Documents and procedure</small></span
+                ><span class="suggestion-arrow">↗</span>
+              </button>
+              <button
+                class="suggestion-card"
+                type="button"
+                data-question="नयाँ सवारी दर्ता गर्ने प्रक्रिया के हो?"
+              >
+                <span class="suggestion-icon">＋</span
+                ><span
+                  ><strong>New vehicle registration</strong
+                  ><small>Steps and legal provisions</small></span
+                ><span class="suggestion-arrow">↗</span>
+              </button>
+              <button
+                class="suggestion-card"
+                type="button"
+                data-question="बाटो इजाजतपत्र नवीकरण कसरी गर्ने?"
+              >
+                <span class="suggestion-icon">⌁</span
+                ><span
+                  ><strong>Route permit renewal</strong
+                  ><small>Renewal rules and fees</small></span
+                ><span class="suggestion-arrow">↗</span>
+              </button>
+            </div>
+          </div>
+
+          <div
+            class="message-list"
+            id="message-list"
+            aria-live="polite"
+            aria-relevant="additions"
+          ></div>
+        </section>
+
+        <footer class="composer-wrap">
+          <form class="composer" id="question-form">
+            <label class="visually-hidden" for="question-input"
+              >Ask GovAgent a question</label
+            >
+            <textarea
+              id="question-input"
+              name="question"
+              rows="1"
+              maxlength="2000"
+              placeholder="Ask about Nepal's transport laws…"
+              required
+            ></textarea>
+            <button
+              class="send-button"
+              id="send-button"
+              type="submit"
+              aria-label="Send question"
+              title="Send question"
+            >
+              <span aria-hidden="true">↑</span>
+            </button>
+          </form>
+          <div class="composer-meta">
+            <span>Enter to send · Shift + Enter for a new line</span
+            ><span id="character-count">0 / 2000</span>
+          </div>
+          <p class="disclaimer">
+            GovAgent can make mistakes. Verify important legal information
+            against official documents.
+          </p>
+        </footer>
+      </main>
+    </div>
+  </body>
+</html>
