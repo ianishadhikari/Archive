@@ -1,71 +1,69 @@
-"""
-Generate embeddings for title + summary fields from chunked legal-document JSON files.
-Model: BAAI/bge-m3 (open source, MIT license, strong Devanagari/Nepali support)
-
-Install first (on your own machine, not this sandbox):
-    pip install FlagEmbedding torch
-
-Usage:
-    python generate_embeddings.py
-"""
-
 import json
-import glob
-import numpy as np
+from pathlib import Path
+
+import torch
 from FlagEmbedding import BGEM3FlagModel
 
-# ---- 1. Load model ----
-# use_fp16=True speeds things up on GPU; set False if running CPU-only and it errors
-import torch
+# ---- 0. Paths (relative to this script, not to where you run it) ----
+BASE = Path(__file__).resolve().parent
+INPUT_FILE = BASE / "karyabidhi_chunks_no_embeddings.json"
+OUTPUT_FILE = BASE / "karyabidhi_chunks_with_new_embeddings.json"
 
-model = BGEM3FlagModel(
-    "BAAI/bge-m3",
-    use_fp16=torch.cuda.is_available()
-)
+# ---- 1. Load chunks ----
+if not INPUT_FILE.exists():
+    raise FileNotFoundError(f"Input file not found: {INPUT_FILE}")
 
-# ---- 2. Load all chunk files ----
-all_chunks = []
-for path in sorted(glob.glob("ch*_chunks_with_summaries.json")):
-    with open(path, "r", encoding="utf-8") as f:
-        chunks = json.load(f)
-        all_chunks.extend(chunks)
+with INPUT_FILE.open("r", encoding="utf-8") as f:
+    all_chunks = json.load(f)
+
+if not isinstance(all_chunks, list) or not all_chunks:
+    raise ValueError("Expected a non-empty JSON list of chunks.")
 
 print(f"Loaded {len(all_chunks)} chunks total")
 
-# ---- 3. Build text to embed: title + summary ----
+# ---- 2. Build text to embed: title + summary ----
 texts = []
 for c in all_chunks:
     title = (c.get("title") or "").strip()
     summary = (c.get("summary") or "").strip()
-    combined = f"{title}. {summary}".strip()
+
+    if title and summary:
+        combined = f"{title}. {summary}"
+    else:
+        combined = title or summary
+
+    if not combined:
+        raise ValueError(f"Empty title and summary in {c['chunk_id']}")
+
     texts.append(combined)
 
-# ---- 4. Generate embeddings (dense vectors) ----
-# BGE-M3 also supports sparse + multi-vector (colbert) outputs if you want hybrid search later
+# ---- 3. Load model ----
+model = BGEM3FlagModel(
+    "BAAI/bge-m3",
+    use_fp16=torch.cuda.is_available(),
+)
+
+# ---- 4. Generate dense embeddings ----
 output = model.encode(
     texts,
     batch_size=12,
-    max_length=512,          # title+summary is short, 512 is plenty
+    max_length=512,
     return_dense=True,
     return_sparse=False,
     return_colbert_vecs=False,
 )
+dense_vecs = output["dense_vecs"]  # shape: (141, 1024)
 
-dense_vecs = output["dense_vecs"]  # shape: (num_chunks, 1024)
+if dense_vecs.shape != (len(all_chunks), 1024):
+    raise ValueError(f"Unexpected embedding shape: {dense_vecs.shape}")
 
-# ---- 5. Save embeddings separately ----
+# ---- 5. Attach embedding to each ORIGINAL chunk and save ----
+for chunk, vec in zip(all_chunks, dense_vecs):
+    chunk["embedding"] = vec.tolist()
 
-embedding_records = []
+with OUTPUT_FILE.open("w", encoding="utf-8") as f:
+    json.dump(all_chunks, f, ensure_ascii=False, indent=2)
 
-for c, vec in zip(all_chunks, dense_vecs):
-    embedding_records.append({
-        "chunk_id": c["chunk_id"],
-        "embedding": vec.tolist()
-    })
-
-with open("chunk_embeddings.json", "w", encoding="utf-8") as f:
-    json.dump(embedding_records, f, ensure_ascii=False, indent=2)
-
-print(f"Saved {len(embedding_records)} embeddings.")
-print("Output file: chunk_embeddings.json")
-print("Embedding dimension:", len(dense_vecs[0]))
+print(f"Saved {len(all_chunks)} chunks with embeddings.")
+print("Embedding dimension:", len(all_chunks[0]["embedding"]))
+print("Output file:", OUTPUT_FILE)
