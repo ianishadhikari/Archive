@@ -383,55 +383,106 @@ def build_context(results: dict[str, Any]) -> str:
 
 
 def ask_llm(question: str, context: str) -> str:
-    """Generate a grounded answer using the retrieved context and Ollama."""
+    """Generate a grounded answer using Qwen3 through Ollama."""
+
+    import logging
+    import time
+
+    logger = logging.getLogger("govagent.rag")
+
     if not context.strip():
         return (
-            "उपलब्ध यातायात कानुनी कागजातबाट यस प्रश्नको उत्तर दिन पर्याप्त "
-            "सम्बन्धित सामग्री भेटिएन। कृपया अर्को तरिकाले प्रश्न सोध्नुहोस्।"
+            "उपलब्ध यातायात कानुनी कागजातबाट यस प्रश्नको उत्तर दिन "
+            "पर्याप्त सम्बन्धित सामग्री भेटिएन।"
         )
 
-    prompt = f"""You are a helper for Nepal's transport (DOTM) laws.
-Use ONLY the CONTEXT. Never invent numbers, fees, legal provisions, or advice
-that are not supported by the CONTEXT. If the context is insufficient, say so.
-Answer in the same language as the QUESTION, using this format:
+    prompt = f"""You are a Nepal transport-law assistant.
 
-उत्तर: (1-2 sentences answering the question)
-कानुनले के भन्छ: (bullet points of the relevant facts from CONTEXT)
-के उल्लेख छैन: (what the CONTEXT does not give, e.g. an amount. If the CONTEXT
-says the amount is in a Schedule (अनुसूची), name that exact Schedule.)
-स्रोत: (only the retrieved chunk IDs, like [ain_ch4_५६], [niyama_ch4_२३])
+Answer the user's question using ONLY the legal CONTEXT below.
 
-When the CONTEXT says a fee is "as per Schedule N" (अनुसूची-N बमोजिमको दस्तुर),
-name exactly that Schedule N. Never use a Schedule number that belongs to
-something else (for example a medical certificate format).
+Rules:
+1. Answer in the same language as the question.
+2. Do not invent laws, fees, numbers, or procedures.
+3. Explain the relevant legal provisions clearly.
+4. Mention what information is missing from the context.
+5. Cite only the retrieved chunk IDs shown in the context.
+6. If an annex is marked UNVERIFIED OCR DRAFT, warn the user to
+   verify its contents against the original PDF.
 
-Some CONTEXT items are marked {{UNVERIFIED OCR DRAFT}}. Their scanned schedule
-text and numbers may be misread. If you use a number from such an item:
-- write the number and add: (अप्रमाणित OCR - PDF पृष्ठ X-Y मा जाँच गर्नुहोस्),
-  using the PDF pages given in that item's marker;
-- if a number looks garbled, or you cannot tell which row or column it belongs
-  to, say it is unclear instead of guessing.
+Use this response format:
 
-Do not cite a chunk ID unless that exact ID appears in the CONTEXT.
-Do not create citations to documents that were not retrieved.
+उत्तर:
+Give a direct answer.
+
+कानुनले के भन्छ:
+- Explain the relevant legal provisions.
+
+के उल्लेख छैन:
+- Mention information not available in the retrieved context.
+
+स्रोत:
+- Cite the relevant chunk IDs.
 
 CONTEXT:
 {context}
 
 QUESTION:
-{question.strip()}"""
+{question.strip()}
 
-    response = ollama.chat(
-        model=LLM_MODEL,
-        messages=[{"role": "user", "content": prompt}],
-        options={"temperature": 0, "num_ctx": NUM_CTX},
-    )
+Provide the final answer now.
+"""
 
-    answer = response["message"]["content"]
-    # Qwen3 may include its reasoning between <think> tags; do not show it.
-    answer = re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL).strip()
-    return answer
+    logger.info("Sending prompt to Ollama model: %s", LLM_MODEL)
+    logger.info("Prompt length: %d characters", len(prompt))
 
+    start_time = time.perf_counter()
+
+    try:
+        response = ollama.chat(
+            model=LLM_MODEL,
+            messages=[
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ],
+            think=False,
+            options={
+                "temperature": 0,
+                "num_ctx": 8192,
+                "num_predict": 512,
+            },
+        )
+
+        elapsed = time.perf_counter() - start_time
+
+        answer = response["message"]["content"]
+
+        answer = re.sub(
+            r"<think>.*?</think>",
+            "",
+            answer,
+            flags=re.DOTALL,
+        ).strip()
+
+        logger.info(
+            "Ollama generation completed in %.2f seconds",
+            elapsed,
+        )
+
+        logger.info(
+            "Generated answer length: %d characters",
+            len(answer),
+        )
+
+        if not answer:
+            raise RuntimeError("Ollama returned an empty answer.")
+
+        return answer
+
+    except Exception:
+        logger.exception("Ollama answer generation failed")
+        raise
 
 # ---------------------------------------------------------------------------
 # Public function used by FastAPI
@@ -470,31 +521,91 @@ def build_sources(results: dict[str, Any]) -> list[dict[str, Any]]:
     return sources
 
 
+
 def answer_question(question: str) -> dict[str, Any]:
-    """Run the complete RAG pipeline and return data suitable for a web API."""
+    """Run the complete RAG pipeline with diagnostic logging."""
+
+    import logging
+    import time
+
+    logger = logging.getLogger("govagent.rag")
+
+    start = time.perf_counter()
+
     question = question.strip() if isinstance(question, str) else ""
+
     if not question:
         raise ValueError("Please enter a question.")
 
+    logger.info("STAGE 1: Starting embedding and retrieval")
+
+    stage_start = time.perf_counter()
+
     results = embed_and_query(question, top_k=TOP_K)
+
+    logger.info(
+        "STAGE 1 COMPLETE: Retrieved %d documents in %.2f seconds",
+        len(results["ids"][0]),
+        time.perf_counter() - stage_start,
+    )
+
     if not results["ids"][0]:
         return {
             "answer": (
-                "उपलब्ध यातायात कानुनी कागजातमा यस प्रश्नसँग सम्बन्धित सामग्री "
-                "भेटिएन। कृपया अर्को तरिकाले प्रश्न सोध्नुहोस्।"
+                "उपलब्ध यातायात कानुनी कागजातमा यस प्रश्नसँग "
+                "सम्बन्धित सामग्री भेटिएन।"
             ),
             "sources": [],
             "validation": ["No relevant documents were retrieved."],
         }
 
+    logger.info("STAGE 2: Building context")
+
     context = build_context(results)
+
+    logger.info(
+        "STAGE 2 COMPLETE: Context contains %d characters",
+        len(context),
+    )
+
+    logger.info("STAGE 3: Sending prompt to Ollama")
+
+    stage_start = time.perf_counter()
+
     answer = ask_llm(question, context)
+
+    logger.info(
+        "STAGE 3 COMPLETE: Ollama generated %d characters in %.2f seconds",
+        len(answer),
+        time.perf_counter() - stage_start,
+    )
+
+    logger.info("STAGE 4: Validating citations")
+
     retrieved_ids = results["ids"][0]
-    validation = check_answer(answer, context, retrieved_ids)
+
+    validation = check_answer(
+        answer,
+        context,
+        retrieved_ids,
+    )
+
+    logger.info("STAGE 4 COMPLETE")
+
+    logger.info("STAGE 5: Building sources")
+
+    sources = build_sources(results)
+
+    logger.info("STAGE 5 COMPLETE")
+
+    logger.info(
+        "RAG PIPELINE COMPLETE: Total time %.2f seconds",
+        time.perf_counter() - start,
+    )
 
     return {
         "answer": answer,
-        "sources": build_sources(results),
+        "sources": sources,
         "validation": validation,
     }
 

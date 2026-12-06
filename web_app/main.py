@@ -212,7 +212,17 @@ def ask_question_endpoint(
 
     try:
 
+        logger.info("Starting RAG pipeline")
+
         result = answer_question(request.question)
+
+        logger.info("RAG pipeline returned successfully")
+
+        logger.info(
+    "Answer length: %d characters",
+    len(result.get("answer", ""))
+)
+
 
         return QuestionResponse(
             answer=result["answer"],
