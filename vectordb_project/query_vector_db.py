@@ -1,3 +1,4 @@
+import json
 
 import chromadb
 from FlagEmbedding import BGEM3FlagModel
@@ -35,7 +36,17 @@ SOURCES = {
         "name": "KARYABIDHI",
         "source_document": "nirdeshika_2060",
     },
+    "5": {
+        "name": "ANNEXES ONLY",
+        "source_document": None,
+        "document_type": "annex",
+    },
 }
+
+# Fetch this many times top_k candidates, then group annex parts together
+# so that one big annex (e.g. annex 63 has 23 parts) cannot fill every slot.
+CANDIDATE_MULTIPLIER = 6
+MIN_CANDIDATES = 30
 
 
 # ============================================================
@@ -129,12 +140,61 @@ def generate_query_embedding(model, query):
 # SEARCH VECTOR DATABASE
 # ============================================================
 
+def build_where_filter(source):
+
+    conditions = []
+
+    if source and source.get("source_document"):
+        conditions.append(
+            {"source_document": source["source_document"]}
+        )
+
+    if source and source.get("document_type"):
+        conditions.append(
+            {"document_type": source["document_type"]}
+        )
+
+    if not conditions:
+        return None
+
+    if len(conditions) == 1:
+        return conditions[0]
+
+    return {"$and": conditions}
+
+
+def group_key(chunk_id, metadata):
+    """Annex parts of the same annex share one key; other chunks stay alone."""
+
+    if metadata.get("content_type") == "annex":
+        return (
+            "annex",
+            metadata.get("source_document"),
+            metadata.get("annex_number"),
+        )
+
+    return ("chunk", chunk_id)
+
+
+def pages_text(page_lists):
+
+    pages = sorted({page for pages in page_lists for page in pages})
+
+    if not pages:
+        return "N/A"
+
+    if len(pages) == 1:
+        return str(pages[0])
+
+    return f"{pages[0]}-{pages[-1]}"
+
+
 def search_database(
     collection,
     model,
     query,
     top_k=DEFAULT_TOP_K,
-    source_document=None,
+    source=None,
 ):
 
     if not query.strip():
@@ -152,55 +212,96 @@ def search_database(
         query,
     )
 
-    # Build metadata filter
-    where_filter = None
+    where_filter = build_where_filter(source)
 
-    if source_document is not None:
-        where_filter = {
-            "source_document": source_document
-        }
-
-    # Do not request more results than available records
-    available_count = collection.count(
-        where=where_filter
-    ) if where_filter else collection.count()
+    # Count how many records the filter allows
+    if where_filter:
+        available_count = len(
+            collection.get(where=where_filter, include=[])["ids"]
+        )
+    else:
+        available_count = collection.count()
 
     if available_count == 0:
         print("No records found for this document source.")
         return
 
-    result_count = min(top_k, available_count)
+    candidate_count = min(
+        max(top_k * CANDIDATE_MULTIPLIER, MIN_CANDIDATES),
+        available_count,
+    )
 
     print("Searching vector database...")
 
-    results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=result_count,
-        where=where_filter,
-        include=[
-            "documents",
-            "metadatas",
-            "distances",
-        ],
-    )
+    # Fetch candidates and group annex parts. If grouping leaves fewer than
+    # top_k results (e.g. one annex with 23 parts filled the candidates),
+    # fetch more candidates and try again.
+    while True:
+
+        results = collection.query(
+            query_embeddings=[query_embedding],
+            n_results=candidate_count,
+            where=where_filter,
+            include=[
+                "documents",
+                "metadatas",
+                "distances",
+            ],
+        )
+
+        ids = results["ids"][0]
+        documents = results["documents"][0]
+        metadatas = results["metadatas"][0]
+        distances = results["distances"][0]
+
+        groups = {}
+        order = []
+
+        for index in range(len(ids)):
+
+            metadata = metadatas[index] or {}
+            key = group_key(ids[index], metadata)
+
+            if key not in groups:
+                groups[key] = {
+                    "best_index": index,
+                    "part_ids": [],
+                    "page_lists": [],
+                }
+                order.append(key)
+
+            group = groups[key]
+            group["part_ids"].append(ids[index])
+
+            try:
+                group["page_lists"].append(
+                    json.loads(metadata.get("source_pages", "[]"))
+                )
+            except (TypeError, ValueError):
+                pass
+
+        if len(order) >= top_k or candidate_count >= available_count:
+            break
+
+        candidate_count = min(candidate_count * 2, available_count)
+
+    selected = order[:top_k]
 
     # ========================================================
     # DISPLAY RESULTS
     # ========================================================
-
-    ids = results["ids"][0]
-    documents = results["documents"][0]
-    metadatas = results["metadatas"][0]
-    distances = results["distances"][0]
 
     print("\n" + "=" * 75)
     print("SEARCH RESULTS")
     print("=" * 75)
 
     print(f"\nQuestion: {query}")
-    print(f"Results found: {len(ids)}")
+    print(f"Results found: {len(selected)}")
 
-    for index in range(len(ids)):
+    for rank, key in enumerate(selected, start=1):
+
+        group = groups[key]
+        index = group["best_index"]
 
         chunk_id = ids[index]
         document = documents[index] or ""
@@ -211,58 +312,48 @@ def search_database(
         similarity = 1.0 - distance
 
         print("\n" + "-" * 75)
-        print(f"RESULT {index + 1}")
+        print(f"RESULT {rank}")
         print("-" * 75)
 
         print(f"Chunk ID: {chunk_id}")
 
-        print(
-            f"Source: "
-            f"{metadata.get('source_document', 'N/A')}"
-        )
+        print(f"Source: {metadata.get('source_document', 'N/A')}")
+        print(f"Document Type: {metadata.get('document_type', 'N/A')}")
+        print(f"Legal Year: {metadata.get('legal_year', 'N/A')}")
 
-        print(
-            f"Document Type: "
-            f"{metadata.get('document_type', 'N/A')}"
-        )
+        if metadata.get("content_type") == "annex":
 
-        print(
-            f"Legal Year: "
-            f"{metadata.get('legal_year', 'N/A')}"
-        )
+            print(f"Annex Number: {metadata.get('annex_number', 'N/A')}")
+            print(f"Annex Title: {metadata.get('annex_title', 'N/A')}")
+            print(f"Related Rule: {metadata.get('related_rule', 'N/A')}")
+            print(
+                f"Matching parts of this annex: "
+                f"{len(group['part_ids'])}"
+            )
+            print(
+                f"PDF pages (matching parts): "
+                f"{pages_text(group['page_lists'])}"
+            )
 
-        print(
-            f"Chapter: "
-            f"{metadata.get('chapter', 'N/A')}"
-        )
+            if metadata.get("needs_verification") is not False:
+                print(
+                    "WARNING: UNVERIFIED OCR DRAFT - do not quote "
+                    "values from this text; check the PDF pages."
+                )
 
-        print(
-            f"Clause Number: "
-            f"{metadata.get('clause_number', 'N/A')}"
-        )
+        else:
 
-        print(
-            f"Subclause Number: "
-            f"{metadata.get('subclause_number', 'N/A')}"
-        )
+            print(f"Chapter: {metadata.get('chapter', 'N/A')}")
+            print(f"Clause Number: {metadata.get('clause_number', 'N/A')}")
+            print(
+                f"Subclause Number: "
+                f"{metadata.get('subclause_number', 'N/A')}"
+            )
 
-        print(
-            f"Title: "
-            f"{metadata.get('title', 'N/A')}"
-        )
-
-        print(
-            f"Content Type: "
-            f"{metadata.get('content_type', 'N/A')}"
-        )
-
-        print(
-            f"Cosine Distance: {distance:.4f}"
-        )
-
-        print(
-            f"Cosine Similarity: {similarity:.4f}"
-        )
+        print(f"Title: {metadata.get('title', 'N/A')}")
+        print(f"Content Type: {metadata.get('content_type', 'N/A')}")
+        print(f"Cosine Distance: {distance:.4f}")
+        print(f"Cosine Similarity: {similarity:.4f}")
 
         print("\nDocument Content:")
         print("-" * 75)
@@ -291,12 +382,12 @@ def select_source():
 
     while True:
 
-        choice = input("\nSelect source (1-4): ").strip()
+        choice = input(f"\nSelect source (1-{len(SOURCES)}): ").strip()
 
         if choice in SOURCES:
             return SOURCES[choice]
 
-        print("Invalid choice. Please select 1, 2, 3, or 4.")
+        print(f"Invalid choice. Please select 1-{len(SOURCES)}.")
 
 
 # ============================================================
@@ -360,9 +451,7 @@ def interactive_query(collection, model):
                 model=model,
                 query=query,
                 top_k=top_k,
-                source_document=selected_source[
-                    "source_document"
-                ],
+                source=selected_source,
             )
 
         except Exception as error:
