@@ -1,4 +1,3 @@
-
 import json
 import math
 from pathlib import Path
@@ -16,7 +15,7 @@ DB_PATH = BASE_DIR / "merged_db"
 COLLECTION_NAME = "dotm_all"
 
 BATCH_SIZE = 100
-EXPECTED_TOTAL = 405
+EXPECTED_TOTAL = 553  # 181 AIN + 83 NIYAMAWALI + 141 KARYABIDHI + 148 ANNEXES
 EXPECTED_DIMENSION = 1024
 
 
@@ -49,13 +48,35 @@ SOURCES = [
         "name": "KARYABIDHI",
         "path": BASE_DIR
         / "karyabidhi_vectordb_project"
-        / "chunk_embeddings_full_updated (1).json",
+        / "karyabidhi_chunks_with_new_embeddings.json",
         "expected_count": 141,
         "source_document": "nirdeshika_2060",
         "document_type": "procedure",
         "legal_year": 2060,
     },
+    {
+        # Annex chunks belong to one of the three documents above.
+        # Their parent document is read per record (see ANNEX_PARENT).
+        "name": "ANNEXES",
+        "path": BASE_DIR.parent
+        / "MAJORWITHEMBEDDING"
+        / "annexes"
+        / "annexes_with_embeddings.json",
+        "expected_count": 148,
+        "source_document": None,
+        "document_type": "annex",
+        "legal_year": None,
+    },
 ]
+
+# Annex records use short names ("ain", "niyamawali", "karyabidhi").
+# Map them to the SAME source_document values the main chunks use, so
+# filtering by document (ain_2049 etc.) also returns that document's annexes.
+ANNEX_PARENT = {
+    "ain": {"source_document": "ain_2049", "legal_year": 2049},
+    "niyamawali": {"source_document": "niyam_2054", "legal_year": 2054},
+    "karyabidhi": {"source_document": "nirdeshika_2060", "legal_year": 2060},
+}
 
 
 # ============================================================
@@ -187,9 +208,22 @@ def prepare_metadata(record, source):
             metadata[key] = value
 
     # Add source information
-    metadata["source_document"] = source["source_document"]
-    metadata["document_type"] = source["document_type"]
-    metadata["legal_year"] = source["legal_year"]
+    if source["name"] == "ANNEXES":
+        parent = ANNEX_PARENT.get(record.get("source_document"))
+
+        if parent is None:
+            raise ValueError(
+                f"Unknown annex parent document in "
+                f"{record.get('chunk_id')}: {record.get('source_document')}"
+            )
+
+        metadata["source_document"] = parent["source_document"]
+        metadata["document_type"] = "annex"
+        metadata["legal_year"] = parent["legal_year"]
+    else:
+        metadata["source_document"] = source["source_document"]
+        metadata["document_type"] = source["document_type"]
+        metadata["legal_year"] = source["legal_year"]
 
     return metadata
 
