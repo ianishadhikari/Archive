@@ -23,7 +23,7 @@ import chromadb
 
 DB_PATH = "./chroma_db"
 COLLECTION_NAME = "nirdeshika_chunks"  # COLLECTION_NAME: a collection is like a table in a normal database. It’s a named group of chunks. One database folder can hold many collections.
-CHUNKS_FILE = "chunk_embeddings_full.json"
+CHUNKS_FILE = "vectordb_project/karyabidhi_vectordb_project/karyabidhi_chunks_with_new_embeddings.json"
 
 
 def load_chunks_with_embeddings():

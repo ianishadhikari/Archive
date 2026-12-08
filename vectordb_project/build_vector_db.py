@@ -15,7 +15,7 @@ DB_PATH = BASE_DIR / "merged_db"
 COLLECTION_NAME = "dotm_all"
 
 BATCH_SIZE = 100
-EXPECTED_TOTAL = 553  # 181 AIN + 83 NIYAMAWALI + 141 KARYABIDHI + 148 ANNEXES
+EXPECTED_TOTAL = 554  # 181 AIN + 83 NIYAMAWALI + 142 KARYABIDHI + 148 ANNEXES
 EXPECTED_DIMENSION = 1024
 
 
@@ -49,7 +49,7 @@ SOURCES = [
         "path": BASE_DIR
         / "karyabidhi_vectordb_project"
         / "karyabidhi_chunks_with_new_embeddings.json",
-        "expected_count": 141,
+        "expected_count": 142,
         "source_document": "nirdeshika_2060",
         "document_type": "procedure",
         "legal_year": 2060,
