@@ -21,7 +21,12 @@ Re-running this script will overwrite the collection with fresh data
 import json
 import chromadb
 
-DB_PATH = "./chroma_db"
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+
+DB_PATH = str(BASE_DIR / "chroma_db")
+
 COLLECTION_NAME = "nirdeshika_chunks"  # COLLECTION_NAME: a collection is like a table in a normal database. It’s a named group of chunks. One database folder can hold many collections.
 CHUNKS_FILE = "vectordb_project/karyabidhi_vectordb_project/karyabidhi_chunks_with_new_embeddings.json"
 

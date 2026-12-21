@@ -229,7 +229,7 @@ def search_database(
     candidate_count = min(
         max(top_k * CANDIDATE_MULTIPLIER, MIN_CANDIDATES),
         available_count,
-    )
+    )  
 
     print("Searching vector database...")
 
